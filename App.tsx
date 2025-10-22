@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
+import { StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import Svg, { Circle, Line, Path, Rect } from 'react-native-svg';
 import * as Haptics from 'expo-haptics';
@@ -83,6 +83,7 @@ const ORBIT_RADIUS_FACTOR = 1.4;
 const ORBIT_TOLERANCE = 6;
 const INWARD_STIFFNESS = 18;
 const OUTWARD_STIFFNESS = 32;
+const UI_FPS = 30;
 const HITSTOP_BASE = 0.08;
 const COMBO_TIMEOUT = 3.2;
 const LONG_ARC_THRESHOLD = 0.6;
@@ -91,7 +92,6 @@ const NEAR_MISS_FLASH = 0.35;
 export default function App() {
   const { width, height } = useWindowDimensions();
   const gameRef = useRef<GameState>(createGameState(width, height));
-  const [, setFrameVersion] = useState(0);
   const [frameSnapshot, setFrameSnapshot] = useState<FrameSnapshot>(() =>
     takeSnapshot(gameRef.current),
   );
@@ -100,12 +100,25 @@ export default function App() {
   const [bestScore, setBestScore] = useState(0);
   const [isHolding, setIsHolding] = useState(false);
   const holdRef = useRef(false);
+  const uiAccRef = useRef(0);
+  const skipUiOneFrameRef = useRef(false);
   const audioRefs = useRef<{
     whoosh: Audio.Sound | null;
     chime: Audio.Sound | null;
     crash: Audio.Sound | null;
     near: Audio.Sound | null;
   }>({ whoosh: null, chime: null, crash: null, near: null });
+  const lastSfxRef = useRef(0);
+  const sfxCooldownMs = 80;
+
+  const canPlaySfx = useCallback(() => {
+    const now = performance.now();
+    if (now - lastSfxRef.current < sfxCooldownMs) {
+      return false;
+    }
+    lastSfxRef.current = now;
+    return true;
+  }, [sfxCooldownMs]);
 
   const resetGame = useCallback(
     (nextPhase: Phase = 'running') => {
@@ -116,7 +129,8 @@ export default function App() {
       phaseRef.current = nextPhase;
       setIsHolding(false);
       holdRef.current = false;
-      setFrameVersion((v) => (v + 1) % 1_000_000);
+      uiAccRef.current = 0;
+      skipUiOneFrameRef.current = false;
     },
     [height, width],
   );
@@ -197,28 +211,35 @@ export default function App() {
       const rawDt = (timestamp - previousTimestamp) / 1000;
       previousTimestamp = timestamp;
       const dt = Math.max(0.001, Math.min(rawDt, 0.05));
+      if (rawDt > 0.3) {
+        console.warn('Frame stall (ms):', Math.round(rawDt * 1000));
+      }
 
       if (phaseRef.current === 'running') {
         const game = gameRef.current;
         const callbacks = {
           onPerfectGate: () => {
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-            const chime = audioRefs.current.chime;
-            chime?.replayAsync().catch(() => undefined);
+            if (canPlaySfx()) {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              audioRefs.current.chime?.replayAsync().catch(() => undefined);
+            }
           },
           onNearMiss: () => {
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            const near = audioRefs.current.near;
-            near?.replayAsync().catch(() => undefined);
+            if (canPlaySfx()) {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              audioRefs.current.near?.replayAsync().catch(() => undefined);
+            }
           },
           onLongArc: () => {
-            const whoosh = audioRefs.current.whoosh;
-            whoosh?.replayAsync().catch(() => undefined);
+            if (canPlaySfx()) {
+              audioRefs.current.whoosh?.replayAsync().catch(() => undefined);
+            }
           },
           onCrash: () => {
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-            const crash = audioRefs.current.crash;
-            crash?.replayAsync().catch(() => undefined);
+            if (canPlaySfx()) {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+              audioRefs.current.crash?.replayAsync().catch(() => undefined);
+            }
             setPhase('crashed');
             phaseRef.current = 'crashed';
             setIsHolding(false);
@@ -227,11 +248,19 @@ export default function App() {
         };
 
         updateGame(game, dt, holdRef.current, callbacks);
-        const snapshot = takeSnapshot(game);
-        setFrameSnapshot(snapshot);
-        setFrameVersion((v) => (v + 1) % 1_000_000);
-        setBestScore((prev) => (snapshot.score > prev ? snapshot.score : prev));
-        if (!snapshot.runActive && phaseRef.current === 'running') {
+
+        uiAccRef.current += dt;
+        if (uiAccRef.current >= 1 / UI_FPS) {
+          uiAccRef.current = 0;
+          if (skipUiOneFrameRef.current) {
+            skipUiOneFrameRef.current = false;
+          } else {
+            const snapshot = takeSnapshot(game);
+            setFrameSnapshot(snapshot);
+            setBestScore((prev) => (snapshot.score > prev ? snapshot.score : prev));
+          }
+        }
+        if (!game.runActive && phaseRef.current === 'running') {
           setPhase('crashed');
           phaseRef.current = 'crashed';
           setIsHolding(false);
@@ -249,7 +278,7 @@ export default function App() {
     };
   }, []);
 
-  const handlePressIn = useCallback(() => {
+  const handleHoldStart = useCallback(() => {
     if (phaseRef.current !== 'running') {
       return;
     }
@@ -258,10 +287,23 @@ export default function App() {
       return;
     }
     setIsHolding(true);
+    holdRef.current = true;
   }, []);
 
-  const handlePressOut = useCallback(() => {
+  const handleHoldEnd = useCallback(() => {
     setIsHolding(false);
+    holdRef.current = false;
+    const game = gameRef.current;
+    if (game.holdTime > 0.08) {
+      game.longArcCharge = Math.min(1.2, game.longArcCharge + game.holdTime * 0.4);
+    }
+    snapRelease(game);
+    game.activeMagnetId = null;
+    game.swingDir = 0;
+    game.wasHolding = false;
+    game.holdTime = 0;
+    game.hitStopTimer = 0;
+    skipUiOneFrameRef.current = true;
   }, []);
 
   const startRun = useCallback(() => {
@@ -406,11 +448,13 @@ export default function App() {
           onMenu={returnToMenu}
         />
       </View>
-      <Pressable
+      <View
         style={StyleSheet.absoluteFill}
         pointerEvents={phase === 'running' ? 'auto' : 'none'}
-        onPressIn={handlePressIn}
-        onPressOut={handlePressOut}
+        onStartShouldSetResponder={() => true}
+        onResponderGrant={handleHoldStart}
+        onResponderRelease={handleHoldEnd}
+        onResponderTerminate={handleHoldEnd}
       />
     </View>
   );
@@ -423,6 +467,35 @@ type GameCallbacks = {
   onCrash: () => void;
 };
 
+function snapRelease(game: GameState) {
+  const id = game.activeMagnetId;
+  if (id == null) {
+    return;
+  }
+  const magnet = game.magnets.find((m) => m.id === id);
+  if (!magnet) {
+    return;
+  }
+
+  const rx = game.orb.x - magnet.x;
+  const rz = game.orb.z - magnet.z;
+  const dist = Math.max(1e-3, Math.hypot(rx, rz));
+  const radialX = rx / dist;
+  const radialZ = rz / dist;
+  const tangentialX = -radialZ;
+  const tangentialZ = radialX;
+
+  const radialVelocity = game.orb.vx * radialX + game.orb.vz * radialZ;
+  game.orb.vx -= radialX * radialVelocity;
+  game.orb.vz -= radialZ * radialVelocity;
+
+  const boost =
+    clamp(TANGENTIAL_BASE + game.holdTime * TANGENTIAL_RATE, TANGENTIAL_BASE, TANGENTIAL_MAX) *
+    0.05;
+  game.orb.vx += tangentialX * boost;
+  game.orb.vz += tangentialZ * boost;
+}
+
 function updateGame(game: GameState, dt: number, isHolding: boolean, callbacks: GameCallbacks) {
   spawnAhead(game);
 
@@ -434,12 +507,17 @@ function updateGame(game: GameState, dt: number, isHolding: boolean, callbacks: 
 
   const previousZ = game.orb.z;
 
+  const wasHolding = game.wasHolding;
+  game.wasHolding = isHolding;
+  const justReleased = !isHolding && wasHolding;
+  if (justReleased) {
+    snapRelease(game);
+    game.hitStopTimer = 0;
+  }
+
   const timeScale = game.hitStopTimer > 0 ? 0.2 : 1;
   game.hitStopTimer = Math.max(0, game.hitStopTimer - dt);
   const stepDt = dt * timeScale;
-
-  const wasHolding = game.wasHolding;
-  game.wasHolding = isHolding;
 
   const targetForward = BASE_FORWARD_SPEED + Math.min(120, game.combo * 12);
   const forwardError = targetForward - game.orb.vz;
@@ -523,9 +601,6 @@ function updateGame(game: GameState, dt: number, isHolding: boolean, callbacks: 
       game.longArcCharge = 0;
     }
   } else {
-    if (wasHolding && game.holdTime > 0.08) {
-      game.longArcCharge = Math.min(1.2, game.longArcCharge + game.holdTime * 0.4);
-    }
     game.activeMagnetId = null;
     game.holdTime = 0;
     game.swingDir = 0;
