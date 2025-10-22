@@ -73,14 +73,16 @@ const ORB_RADIUS = 14;
 const BASE_FORWARD_SPEED = 190;
 const LATERAL_DAMPING = 0.9985;
 const FORWARD_ACCEL = 260;
-const MAGNET_ATTRACT_COEFF = 540;
-const SPRING_STIFFNESS = 22;
 const RADIAL_DAMPING = 3.2;
 const TANGENTIAL_GAIN = 0.36;
 const TANGENTIAL_BASE = 150;
 const TANGENTIAL_RATE = 260;
 const TANGENTIAL_MAX = 560;
 const EDGE_REPEL = 140;
+const ORBIT_RADIUS_FACTOR = 1.4;
+const ORBIT_TOLERANCE = 6;
+const INWARD_STIFFNESS = 18;
+const OUTWARD_STIFFNESS = 32;
 const HITSTOP_BASE = 0.08;
 const COMBO_TIMEOUT = 3.2;
 const LONG_ARC_THRESHOLD = 0.6;
@@ -482,11 +484,20 @@ function updateGame(game: GameState, dt: number, isHolding: boolean, callbacks: 
       }
 
       const swingDirection = game.swingDir || (Math.sign(tangentialVelocity) || 1);
-      const desiredRadius = magnet.radius + ORB_RADIUS * 1.12;
+      const desiredRadius = magnet.radius + ORB_RADIUS * ORBIT_RADIUS_FACTOR;
       const radiusError = distance - desiredRadius;
-      const attraction =
-        (magnet.strength * MAGNET_ATTRACT_COEFF) / Math.pow(distance + 18, 2);
-      const radialAccel = -attraction - radiusError * SPRING_STIFFNESS - radialVelocity * RADIAL_DAMPING;
+      let radialAccel = 0;
+      if (radiusError > ORBIT_TOLERANCE) {
+        radialAccel =
+          -Math.min(radiusError * INWARD_STIFFNESS, 420) -
+          radialVelocity * (RADIAL_DAMPING * 0.6);
+      } else if (radiusError < -ORBIT_TOLERANCE) {
+        radialAccel =
+          Math.min(-radiusError * OUTWARD_STIFFNESS, 520) -
+          radialVelocity * (RADIAL_DAMPING * 0.9);
+      } else {
+        radialAccel = -radialVelocity * (RADIAL_DAMPING * 0.65);
+      }
 
       const tangentialTarget =
         swingDirection *
