@@ -68,7 +68,16 @@ type FrameSnapshot = {
 
 const ORB_RADIUS = 14;
 const BASE_FORWARD_SPEED = 190;
-const LATERAL_DAMPING = 0.99;
+const LATERAL_DAMPING = 0.9985;
+const FORWARD_ACCEL = 260;
+const MAGNET_ATTRACT_COEFF = 540;
+const SPRING_STIFFNESS = 22;
+const RADIAL_DAMPING = 3.2;
+const TANGENTIAL_GAIN = 0.36;
+const TANGENTIAL_BASE = 150;
+const TANGENTIAL_RATE = 260;
+const TANGENTIAL_MAX = 560;
+const EDGE_REPEL = 140;
 const HITSTOP_BASE = 0.08;
 const COMBO_TIMEOUT = 3.2;
 const LONG_ARC_THRESHOLD = 0.6;
@@ -327,66 +336,79 @@ function updateGame(game: GameState, dt: number, isHolding: boolean, callbacks: 
   game.wasHolding = isHolding;
 
   const targetForward = BASE_FORWARD_SPEED + Math.min(120, game.combo * 12);
-  const velocityMagnitude = Math.hypot(game.orb.vx, game.orb.vz);
-  const speedAdjust = (targetForward - velocityMagnitude) * Math.min(1, stepDt * 2.4);
-  if (velocityMagnitude > 0.001) {
-    const nx = game.orb.vx / velocityMagnitude;
-    const nz = game.orb.vz / velocityMagnitude;
-    game.orb.vx += nx * speedAdjust;
-    game.orb.vz += nz * speedAdjust;
-  } else {
-    game.orb.vz += speedAdjust;
-  }
-  const lateralDrag = Math.pow(LATERAL_DAMPING, stepDt * 60);
+  const forwardError = targetForward - game.orb.vz;
+  const forwardAccel = clamp(forwardError * 2.2, -FORWARD_ACCEL, FORWARD_ACCEL);
+  game.orb.vz += forwardAccel * stepDt;
+
+  const lateralDrag = Math.exp(Math.log(LATERAL_DAMPING) * stepDt * 60);
   game.orb.vx *= lateralDrag;
 
   if (isHolding) {
     const magnet = findNearestMagnet(game);
     if (magnet) {
-      const dx = magnet.x - game.orb.x;
-      const dz = magnet.z - game.orb.z;
-      const distance = Math.max(8, Math.hypot(dx, dz));
-      const radialX = dx / distance;
-      const radialZ = dz / distance;
+      const rx = game.orb.x - magnet.x;
+      const rz = game.orb.z - magnet.z;
+      const distance = Math.max(4, Math.hypot(rx, rz));
+      const radialX = rx / distance;
+      const radialZ = rz / distance;
+      const tangentialX = -radialZ;
+      const tangentialZ = radialX;
+
+      const radialVelocity = game.orb.vx * radialX + game.orb.vz * radialZ;
+      const tangentialVelocity = game.orb.vx * tangentialX + game.orb.vz * tangentialZ;
+      const cross = game.orb.vx * radialZ - game.orb.vz * radialX;
 
       if (!wasHolding || game.activeMagnetId !== magnet.id) {
-        const cross = game.orb.vx * radialZ - game.orb.vz * radialX;
-        let dir = cross === 0 ? game.swingDir : Math.sign(cross);
-        if (!dir || dir === 0) {
-          dir = game.orb.vx >= 0 ? 1 : -1;
+        let dir = 0;
+        if (Math.abs(tangentialVelocity) > 1.5) {
+          dir = Math.sign(tangentialVelocity);
+        }
+        if (!dir && Math.abs(cross) > 0.001) {
+          dir = Math.sign(cross);
+        }
+        if (!dir && Math.abs(game.orb.vx) > 0.6) {
+          dir = Math.sign(game.orb.vx);
+        }
+        if (!dir) {
+          dir = game.swingDir || 1;
         }
         game.swingDir = dir;
+      } else if (Math.abs(tangentialVelocity) > 1.2) {
+        game.swingDir = Math.sign(tangentialVelocity);
+      }
+
+      const swingDirection = game.swingDir || (Math.sign(tangentialVelocity) || 1);
+      const desiredRadius = magnet.radius + ORB_RADIUS * 1.12;
+      const radiusError = distance - desiredRadius;
+      const attraction =
+        (magnet.strength * MAGNET_ATTRACT_COEFF) / Math.pow(distance + 18, 2);
+      const radialAccel = -attraction - radiusError * SPRING_STIFFNESS - radialVelocity * RADIAL_DAMPING;
+
+      const tangentialTarget =
+        swingDirection *
+        clamp(
+          TANGENTIAL_BASE + game.holdTime * TANGENTIAL_RATE,
+          TANGENTIAL_BASE,
+          TANGENTIAL_MAX,
+        );
+      const tangentialAccel = (tangentialTarget - tangentialVelocity) * TANGENTIAL_GAIN;
+
+      game.orb.vx += (radialX * radialAccel + tangentialX * tangentialAccel) * stepDt;
+      game.orb.vz += (radialZ * radialAccel + tangentialZ * tangentialAccel) * stepDt;
+
+      const minDistance = magnet.radius + ORB_RADIUS * 0.8;
+      if (distance < minDistance) {
+        const pushOut = (minDistance - distance) * EDGE_REPEL;
+        game.orb.vx += radialX * pushOut * stepDt;
+        game.orb.vz += radialZ * pushOut * stepDt;
       }
 
       game.activeMagnetId = magnet.id;
       game.holdTime += stepDt;
-
-      const tangDirX = -radialZ * (game.swingDir || 1);
-      const tangDirZ = radialX * (game.swingDir || 1);
-      const radialVelocity = game.orb.vx * radialX + game.orb.vz * radialZ;
-      const tangentialVelocity = game.orb.vx * tangDirX + game.orb.vz * tangDirZ;
-
-      const pullStrength = magnet.strength / Math.max(distance, magnet.radius * 0.8);
-      const radialBrake = -radialVelocity * 4.6;
-      const tangentialTarget = clamp(targetForward * 0.8 + game.holdTime * 240, 60, 420);
-      const tangentialError = tangentialTarget - tangentialVelocity;
-      const tangentialAccel = clamp(tangentialError, -magnet.strength, magnet.strength);
-
-      game.orb.vx += (radialX * pullStrength + radialX * radialBrake) * stepDt;
-      game.orb.vz += (radialZ * pullStrength + radialZ * radialBrake) * stepDt;
-      game.orb.vx += tangDirX * tangentialAccel * stepDt;
-      game.orb.vz += tangDirZ * tangentialAccel * stepDt;
-
-      const safeDistance = magnet.radius + ORB_RADIUS * 0.9;
-      if (distance < safeDistance) {
-        const push = (safeDistance - distance) * 180;
-        game.orb.vx -= radialX * push * stepDt;
-        game.orb.vz -= radialZ * push * stepDt;
-      }
+      game.longArcCharge = 0;
     }
-    game.longArcCharge = 0;
   } else {
-    if (wasHolding && game.holdTime > 0.1) {
+    if (wasHolding && game.holdTime > 0.08) {
       game.longArcCharge = Math.min(1.2, game.longArcCharge + game.holdTime * 0.4);
     }
     game.activeMagnetId = null;
@@ -414,11 +436,11 @@ function updateGame(game: GameState, dt: number, isHolding: boolean, callbacks: 
   const maxX = game.corridor.maxX - ORB_RADIUS;
   if (game.orb.x < minX) {
     game.orb.x = minX;
-    game.orb.vx = Math.abs(game.orb.vx) * 0.4;
+    game.orb.vx = Math.abs(game.orb.vx) * 0.6;
     game.nearMissTimer = Math.max(game.nearMissTimer, 0.15);
   } else if (game.orb.x > maxX) {
     game.orb.x = maxX;
-    game.orb.vx = -Math.abs(game.orb.vx) * 0.4;
+    game.orb.vx = -Math.abs(game.orb.vx) * 0.6;
     game.nearMissTimer = Math.max(game.nearMissTimer, 0.15);
   }
 
@@ -522,7 +544,7 @@ function spawnAhead(game: GameState, bootstrap = false) {
       x: randomBetween(minX, maxX),
       z: game.spawnZ,
       radius: randomBetween(26, 34),
-      strength: randomBetween(160, 230),
+      strength: randomBetween(180, 260),
       hue: randomBetween(180, 260),
     };
     game.magnets.push(magnet);
